@@ -1,0 +1,225 @@
+import Foundation
+import SwiftData
+import SwiftUI
+
+@Model final class Project {
+    @Attribute(.unique) var id: UUID
+    var name: String
+    var colorHex: String
+    var order: Int
+    var createdAt: Date
+    init(name: String, colorHex: String, order: Int = 0) {
+        id = UUID(); self.name = name; self.colorHex = colorHex; self.order = order; createdAt = .now
+    }
+}
+
+@Model final class Category {
+    @Attribute(.unique) var id: UUID
+    var name: String
+    var colorHex: String
+    var tracksWork: Bool
+    var order: Int
+    init(name: String, colorHex: String, tracksWork: Bool = false, order: Int = 0) {
+        id = UUID(); self.name = name; self.colorHex = colorHex; self.tracksWork = tracksWork; self.order = order
+    }
+}
+
+@Model final class WorkCommitment {
+    @Attribute(.unique) var id: UUID
+    var title: String
+    var plannedSeconds: Double
+    var skippedSeconds: Double
+    var createdAt: Date
+    var originalEnd: Date
+    // Source placement retained even if it is later split or removed.
+    var sourceStart: Date?
+    var sourceEnd: Date?
+    var sourceEventID: UUID?
+    var categoryID: UUID?
+    var colorHex: String
+    var notes: String
+    // Explicitly persisted when a placement is deleted, so unfinished work survives.
+    var releasedToDebt: Bool
+    // Nil only for records created before Projects existed; backfilled to the default project on load.
+    var projectID: UUID?
+    // Set when the commitment is created while its project and category have an active goal.
+    // Debt, reschedules, and Quick Start payments reuse the commitment, so they advance the same goal.
+    var goalID: UUID?
+    var subgoalID: UUID?
+    init(title: String, plannedSeconds: Double, originalEnd: Date, categoryID: UUID?, colorHex: String) {
+        id = UUID(); self.title = title; self.plannedSeconds = plannedSeconds; skippedSeconds = 0
+        createdAt = .now; self.originalEnd = originalEnd; self.categoryID = categoryID
+        self.colorHex = colorHex; notes = ""; releasedToDebt = false
+    }
+}
+
+@Model final class Goal {
+    @Attribute(.unique) var id: UUID
+    var projectID: UUID
+    var parentGoalID: UUID?
+    var categoryID: UUID
+    var targetSeconds: Double
+    // End of the deadline day.
+    var deadline: Date
+    // Only timer work recorded on or after this moment counts toward the goal.
+    var createdAt: Date
+    // 1 = Sunday ... 7 = Saturday, matching Calendar's .weekday component.
+    var workdays: [Int]
+    var plannedDailySeconds: Double?
+    var completedAt: Date?
+    // Nil for unnamed goals, which display their category's name.
+    var name: String?
+    init(projectID: UUID, categoryID: UUID, targetSeconds: Double, deadline: Date, workdays: [Int]) {
+        id = UUID(); self.projectID = projectID; self.categoryID = categoryID; self.targetSeconds = targetSeconds
+        self.deadline = deadline; createdAt = .now; self.workdays = workdays
+    }
+}
+
+@Model final class ScheduleEvent {
+    @Attribute(.unique) var id: UUID
+    var title: String
+    var subtitle: String
+    var start: Date
+    var end: Date
+    var categoryID: UUID?
+    var colorOverride: String?
+    var location: String
+    var notes: String
+    var commitmentID: UUID?
+    var subgoalID: UUID?
+    // Nil is retained only for blocks created before the per-block tracking toggle.
+    var tracksTime: Bool?
+    var isRescheduled: Bool
+    var recurrenceID: UUID?
+    var occurrenceKey: String?
+    // Nil only for records created before Projects existed; backfilled to the default project on load.
+    var projectID: UUID?
+    // Nil for blocks created before Quick Start existed; means false. True marks a block improvised
+    // via Quick Start, not part of the original plan, which is safe to auto-extend while its timer runs.
+    var isAdHoc: Bool?
+    init(title: String, start: Date, end: Date, categoryID: UUID? = nil) {
+        id = UUID(); self.title = title; subtitle = ""; self.start = start; self.end = end
+        self.categoryID = categoryID; location = ""; notes = ""; tracksTime = false; isRescheduled = false; isAdHoc = false
+    }
+    var duration: Double { max(0, end.timeIntervalSince(start)) }
+}
+
+@Model final class WorkSession {
+    @Attribute(.unique) var id: UUID
+    var commitmentID: UUID
+    var eventID: UUID?
+    var subgoalID: UUID?
+    var startedAt: Date
+    var segmentStartedAt: Date?
+    var pausedAt: Date?
+    var endedAt: Date?
+    var accumulatedSeconds: Double
+    var isManual: Bool?
+    // Optional so stores created before Developer Mode migrate without data loss.
+    // Nil always means normal real-time behavior.
+    var timeScale: Double?
+    // Exact active intervals for focus analytics; nil identifies legacy records.
+    var focusSegmentsData: Data?
+    init(commitmentID: UUID, eventID: UUID?, now: Date, timeScale: Double = 1) {
+        id = UUID(); self.commitmentID = commitmentID; self.eventID = eventID
+        startedAt = now; segmentStartedAt = now; accumulatedSeconds = 0; self.timeScale = max(1, timeScale)
+        focusSegmentsData = try? JSONEncoder().encode([FocusInterval]())
+    }
+    func duration(at now: Date) -> Double {
+        accumulatedSeconds + (segmentStartedAt.map { max(0, (endedAt ?? now).timeIntervalSince($0)) * (timeScale ?? 1) } ?? 0)
+    }
+    var isPaused: Bool { endedAt == nil && segmentStartedAt == nil }
+    func pause(at now: Date) {
+        guard endedAt == nil, let start = segmentStartedAt else { return }
+        if let data = focusSegmentsData, var intervals = try? JSONDecoder().decode([FocusInterval].self, from: data) {
+            intervals.append(FocusInterval(start: start, end: max(start, now)))
+            focusSegmentsData = try? JSONEncoder().encode(intervals)
+        }
+        accumulatedSeconds += max(0, now.timeIntervalSince(start)) * (timeScale ?? 1); segmentStartedAt = nil; pausedAt = now
+    }
+    func resume(at now: Date) {
+        guard isPaused else { return }; segmentStartedAt = now; pausedAt = nil
+    }
+    func stop(at now: Date) { guard endedAt == nil else { return }; pause(at: now); endedAt = now }
+}
+
+@Model final class RecurrenceRule {
+    @Attribute(.unique) var id: UUID
+    var title: String
+    var subtitle: String
+    var start: Date
+    var duration: Double
+    var frequency: String
+    var until: Date
+    var categoryID: UUID?
+    var colorOverride: String?
+    var location: String
+    var notes: String
+    var tracksWork: Bool
+    // Tombstones also include edited/deleted occurrences: materialization is idempotent.
+    var generatedKeys: [String]
+    var projectID: UUID?
+    var subgoalID: UUID?
+    init(event: ScheduleEvent, frequency: String, until: Date, tracksWork: Bool) {
+        id = UUID(); title = event.title; subtitle = event.subtitle; start = event.start; duration = event.duration
+        self.frequency = frequency; self.until = until; categoryID = event.categoryID
+        colorOverride = event.colorOverride; location = event.location; notes = event.notes
+        self.tracksWork = tracksWork; generatedKeys = []; projectID = event.projectID
+        subgoalID = event.subgoalID
+    }
+}
+
+@Model final class WeekTemplate {
+    @Attribute(.unique) var id: UUID
+    var name: String
+    var createdAt: Date
+    var order: Int
+    var projectID: UUID?
+    init(name: String, order: Int = 0, projectID: UUID? = nil) {
+        id = UUID(); self.name = name; createdAt = .now; self.order = order; self.projectID = projectID
+    }
+}
+
+@Model final class TemplateBlock {
+    @Attribute(.unique) var id: UUID
+    var templateID: UUID
+    // 1 = Sunday ... 7 = Saturday, matching Calendar's .weekday component.
+    var weekday: Int
+    var startMinute: Int
+    var endMinute: Int
+    var title: String
+    var subtitle: String?
+    var categoryID: UUID?
+    var colorOverride: String?
+    var tracksTime: Bool
+    var subgoalID: UUID?
+    init(templateID: UUID, weekday: Int, startMinute: Int, endMinute: Int, title: String, subtitle: String? = nil, categoryID: UUID?, colorOverride: String?, tracksTime: Bool) {
+        id = UUID(); self.templateID = templateID; self.weekday = weekday
+        self.startMinute = startMinute; self.endMinute = endMinute; self.title = title; self.subtitle = subtitle
+        self.categoryID = categoryID; self.colorOverride = colorOverride; self.tracksTime = tracksTime
+    }
+}
+
+@Model final class PlannerSettings {
+    @Attribute(.unique) var id: UUID
+    var categoriesInitialized: Bool
+    // Optional so existing local stores migrate without losing their settings.
+    var resetsDebtDaily: Bool?
+    var showsTodosDaily: Bool?
+    init() { id = UUID(); categoriesInitialized = true; resetsDebtDaily = false }
+}
+
+@Model final class TodoItem {
+    @Attribute(.unique) var id: UUID
+    var title: String
+    var day: Date
+    var isCompleted: Bool
+    var createdAt: Date
+    var projectID: UUID?
+    /// The calendar block this to-do was dropped onto, if any.
+    var eventID: UUID?
+    init(title: String, day: Date, projectID: UUID?) {
+        id = UUID(); self.title = title; self.day = day; self.projectID = projectID
+        isCompleted = false; createdAt = .now
+    }
+}
